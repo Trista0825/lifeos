@@ -1,7 +1,7 @@
 /* LifeOS 前端 — 原生 JavaScript，不需要編譯 */
 'use strict';
 
-const APP_VERSION = '3.0.1';
+const APP_VERSION = '3.1.1';
 const ENTITIES = ['Transactions', 'Tasks', 'Events', 'Routines', 'RoutineLogs', 'Notes', 'Bills', 'Quick', 'Shared'];
 
 // 選項來自原本的記帳小程序；清單只是建議，輸入框仍可打清單以外的新值
@@ -1786,6 +1786,48 @@ function sharedCalc(rows) {
   });
   return { owed: Math.round(owed * 100) / 100, fund, fundIn, fundOut };
 }
+// 月份結清（跟後端 settleInfo_ 同算法）：各月分攤後的金額、哪些月已標記、已轉但還沒對應月份的錢
+function settleInfo(rows) {
+  rows = rows || S.data.Shared || [];
+  const nets = {}, closed = {}, tagged = {};
+  let paid = 0;
+  rows.forEach(r => {
+    if (r.kind === 'expense' && r.payer !== 'fund') { const ym = String(r.date).slice(0, 7); nets[ym] = (nets[ym] || 0) + (r.payer === 'me' ? 1 : -1) * (Number(r.otherShare) || 0); }
+    else if (r.kind === 'close') closed[r.note] = true;
+    else if (r.kind === 'settle') {
+      const v = (r.payer === 'partner' ? 1 : -1) * (Number(r.amount) || 0);
+      paid += v;
+      const sm = settleMonth(r); if (sm) tagged[sm] = (tagged[sm] || 0) + v;
+    }
+  });
+  const r2 = x => Math.round(x * 100) / 100;
+  Object.keys(nets).forEach(k => { nets[k] = r2(nets[k]); });
+  const closedNet = Object.keys(closed).reduce((t, k) => t + (nets[k] || 0), 0);
+  const open = Object.keys(nets).sort().filter(k => !closed[k] && Math.abs(nets[k]) >= 1)
+    .map(k => ({ month: k, net: nets[k], paid: r2(tagged[k] || 0), left: r2(nets[k] - (tagged[k] || 0)) }));
+  const openTagged = open.reduce((t, o) => t + o.paid, 0);
+  return { nets, closed, open, tagged, credit: r2(paid - closedNet - openTagged) };
+}
+// 還款備註開頭是 yyyy-MM 的，算在那個月（例如「2026-07 房租」）
+function settleMonth(r) { const m = String(r.note || '').match(/^(\d{4}-\d{2})(?:\s|$)/); return m ? m[1] : ''; }
+// 以目前使用者角度描述一個金額（正數＝伴侶要給她）
+function netLabel(net) {
+  const v = owedToMe(net);
+  return Math.abs(v) < 1 ? '打平' : v > 0 ? `${otherName()}要給你 ${money(v)}` : `你要給${otherName()} ${money(-v)}`;
+}
+function ymText(ym, withYear) { return (withYear ? Number(ym.slice(0, 4)) + ' 年 ' : '') + Number(ym.slice(5)) + ' 月'; }
+function unsettledCard(si) {
+  const multiYear = si.open.some(o => o.month.slice(0, 4) !== today().slice(0, 4));
+  const creditWho = si.credit > 0 ? who('partner') : who('me');
+  return `<div class="card"><h3>未結清月份</h3>
+    ${si.open.length ? `<ul class="list">${si.open.map(o => `<li class="item"><div class="main" data-act="goSharedMonth" data-month="${o.month}"><div class="title">${ymText(o.month, multiYear)}</div></div>
+      <div class="amount-col"><div class="impact ${owedToMe(o.net) > 0 ? 'income' : 'expense'}">${esc(netLabel(o.net))}</div>${Math.abs(o.paid) >= 1 ? `<div class="impact muted">已轉 ${money(Math.abs(o.paid))}・${Math.abs(o.left) < 1 ? '已轉齊 ✔' : '還差 ' + money(Math.abs(o.left))}</div>` : ''}</div></li>`).join('')}</ul>`
+      : '<div class="empty">✅ 所有月份都已結清</div>'}
+    ${si.open.length > 1 ? `<p class="help">合計還差：${esc(netLabel(si.open.reduce((t, o) => t + o.left, 0)))}</p>` : ''}
+    ${Math.abs(si.credit) >= 1 ? `<p class="help">${esc(creditWho)}已轉、還沒對應到月份的錢：${money(Math.abs(si.credit))}（標記結清時會先拿來抵）</p>` : ''}
+  </div>`;
+}
+
 // 以目前使用者角度：正數＝對方要給你
 function owedToMe(owed) { return S.role === 'partner' ? -owed : owed; }
 function impactText(r) {
@@ -1814,7 +1856,9 @@ function sharedPanel() {
   const c = sharedCalc(rows);
   const mine = owedToMe(c.owed);
   const m = S.moneyMonth;
-  const mrows = rows.filter(r => String(r.date).slice(0, 7) === m).sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt).localeCompare(String(a.createdAt)));
+  const si = settleInfo(rows);
+  const mClosed = !!si.closed[m];
+  const mrows = rows.filter(r => r.kind !== 'close' && String(r.date).slice(0, 7) === m).sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt).localeCompare(String(a.createdAt)));
   const mc = sharedCalc(mrows);
   const mExp = sharedCalc(mrows.filter(r => r.kind === 'expense')); // 這個月只看支出，還款只影響累計
   const paid = k => sum(mrows.filter(r => r.kind === 'expense' && r.payer === k));
@@ -1844,10 +1888,37 @@ function sharedPanel() {
         <div><span>你付的</span><b>${money(paid(myKey()))}</b></div>
         <div><span>${otherName()}付的</span><b>${money(paid(otherKey()))}</b></div>
         <div><span>這個月的支出${owedToMe(mExp.owed) >= 0 ? otherName() + '要分給你' : '你要分給' + otherName()}</span><b>${money(Math.abs(owedToMe(mExp.owed)))}</b></div>
-      </div></div>
+        <div><span>狀態</span><b class="${mClosed ? 'income' : ''}">${mClosed ? '✅ 已結清' : Math.abs(si.nets[m] || 0) < 1 ? '—' : '⏳ 未結清'}</b></div>
+        ${rows.filter(r => r.kind === 'settle' && settleMonth(r) === m).map(r => `<div><span>${r.note === m + ' 結清' ? '結清時補記的還款' : '算在這個月的還款' + (r.note.slice(8).trim() ? '・' + esc(r.note.slice(8).trim()) : '')}（${Number(r.date.slice(5, 7))}/${Number(r.date.slice(8))}）</span><b>${who(r.payer)} → ${who(r.payer === 'me' ? 'partner' : 'me')} ${money(r.amount)}</b></div>`).join('')}
+        ${!mClosed && Math.abs((si.tagged[m] || 0)) >= 1 ? `<div><span>這個月還差</span><b>${esc(netLabel((si.nets[m] || 0) - si.tagged[m]))}</b></div>` : ''}
+      </div>
+      ${owner && (mClosed || Math.abs(si.nets[m] || 0) >= 1) ? `<div class="form-actions" style="grid-template-columns:1fr"><button class="btn ${mClosed ? 'secondary' : ''}" data-act="${mClosed ? 'reopenMonth' : 'closeMonth'}" data-month="${m}">${mClosed ? '取消 ' + Number(m.slice(5)) + ' 月結清' : '標記 ' + Number(m.slice(5)) + ' 月已結清'}</button></div>` : ''}
+    </div>
+    ${unsettledCard(si)}
     ${Object.keys(groups).length ? Object.entries(groups).map(([d, arr]) => `<div class="group-head"><span>${dateLabel(d)}</span></div>
       <div class="card tight">${list(arr.map(sharedRow), '')}</div>`).join('') : '<div class="card"><div class="empty">這個月還沒有共同支出</div></div>'}
     ${owner ? receivablesCard() : ''}`;
+}
+async function monthClose(ym, close) {
+  const si = settleInfo();
+  const label = ymText(ym);
+  if (close) {
+    const net0 = si.nets[ym] || 0, pre = si.tagged[ym] || 0, net = net0 - pre, v = owedToMe(net);
+    const used = net >= 1 ? Math.min(net, Math.max(0, si.credit)) : net <= -1 ? Math.min(-net, Math.max(0, -si.credit)) : 0;
+    const need = Math.abs(net) - used;
+    const msg = [`標記 ${label} 已結清？`, `${label}分攤後：${netLabel(net0)}`]
+      .concat(Math.abs(pre) >= 1 ? [`之前已轉、算在這個月的 ${money(Math.abs(pre))}`] : [])
+      .concat(used >= 1 ? [`會先用掉之前已轉（沒寫月份）的 ${money(used)}`] : [])
+      .concat(need >= 1 ? [`並自動補記一筆還款 ${money(need)}（${v > 0 ? otherName() + ' → 你' : '你 → ' + otherName()}）`] : []);
+    if (!confirm(msg.join('\n'))) return;
+  } else if (!confirm(`取消 ${label} 的結清標記？（標記時自動補記的那筆還款也會刪掉）`)) return;
+  if (!navigator.onLine) { toast('要連上網路才能標記結清', true); return; }
+  try {
+    await flush();
+    await api({ action: close ? 'closeMonth' : 'reopenMonth', month: ym });
+    await syncAll(true);
+    toast(close ? `✅ ${label}已結清` : `已取消 ${label} 結清`);
+  } catch (err) { toast(err.message, true); }
 }
 VIEWS.shared = function () {
   return `<div class="toolbar">${monthNav('moneyMonth', S.moneyMonth)}</div>${sharedPanel()}`;
@@ -1903,7 +1974,15 @@ function sharedForm(rec, preset) {
     });
     fields.push({ name: 'otherShare', label: '對方要負擔多少', type: 'number', hidden: v => v.payer === 'fund' || v.split !== 'custom' });
   } else {
-    fields.push({ name: 'note', label: '備註（可留空）' });
+    if (kind === 'settle') {
+      const si = settleInfo();
+      const months = uniq(si.open.map(o => o.month).concat(rec && settleMonth(rec) ? [settleMonth(rec)] : [])).sort();
+      fields.push({
+        name: 'month', label: '算在哪個月（可不選）', type: 'select',
+        options: [['', '不指定（標記結清時再拿來抵）']].concat(months.map(mm => [mm, ymText(mm, true) + (si.open.find(o => o.month === mm) ? '・還差 ' + money(Math.abs(si.open.find(o => o.month === mm).left)) : '')]))
+      });
+    }
+    fields.push({ name: 'note', label: '備註（可留空）', placeholder: kind === 'settle' ? '例如：房租' : '' });
   }
   const owner = S.role !== 'partner';
   // 你自己的錢進出時，順便記到你的個人帳
@@ -1921,6 +2000,7 @@ function sharedForm(rec, preset) {
   }
   if (!rec && kind === 'fund_in') { v0.amount = 5000; if (personal) v0.account = '現金'; }
   if (!rec && kind === 'settle' && personal) v0.account = '';
+  if (kind === 'settle') { v0.month = rec ? settleMonth(rec) : ''; if (rec && v0.month) v0.note = String(rec.note).slice(8).trim(); }
   openForm({
     title: (rec ? '編輯' : '新增') + titles[kind],
     values: v0,
@@ -1931,6 +2011,7 @@ function sharedForm(rec, preset) {
       if (!(amt > 0)) throw new Error('請輸入金額');
       if (!v.date) throw new Error('請選擇日期');
       const data = { kind, payer: v.payer, amount: amt, date: v.date, note: String(v.note || '').trim() };
+      if (kind === 'settle' && v.month) data.note = (v.month + ' ' + data.note).trim();
       if (kind === 'expense') {
         data.split = v.payer === 'fund' ? '' : v.split;
         data.otherShare = v.split === 'custom' ? Number(v.otherShare) : v.split === 'full' ? amt : Math.round(amt / 2 * 100) / 100;
@@ -2133,6 +2214,9 @@ Object.assign(ACTIONS, {
   newFundIn: () => sharedForm(null, { kind: 'fund_in' }),
   newFundExp: () => sharedForm(null, { kind: 'expense', payer: 'fund' }),
   editShared: el => sharedForm(find('Shared', el.dataset.id)),
+  goSharedMonth: el => { S.moneyMonth = el.dataset.month; render(); window.scrollTo(0, 0); },
+  closeMonth: el => monthClose(el.dataset.month, true),
+  reopenMonth: el => monthClose(el.dataset.month, false),
   openMigrate: () => go('sharedMigrate'),
   migBack: () => { S.moneyMode = 'shared'; go('money'); },
   migCommit: () => commitMigrate(),
