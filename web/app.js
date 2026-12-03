@@ -1,7 +1,7 @@
 /* LifeOS 前端 — 原生 JavaScript，不需要編譯 */
 'use strict';
 
-const APP_VERSION = '3.1.1';
+const APP_VERSION = '3.2.0';
 const ENTITIES = ['Transactions', 'Tasks', 'Events', 'Routines', 'RoutineLogs', 'Notes', 'Bills', 'Quick', 'Shared'];
 
 // 選項來自原本的記帳小程序；清單只是建議，輸入框仍可打清單以外的新值
@@ -295,12 +295,12 @@ function applyRoleUi() { document.body.classList.toggle('partner', S.role === 'p
 /* ───────── 資料操作（本機立即生效） ───────── */
 const find = (entity, id) => S.data[entity].find(r => r.id === id);
 
-function createRec(entity, data) {
+function createRec(entity, data, opts) {
   const now = nowIso();
   const rec = Object.assign({}, data, { id: uid(), createdAt: now, updatedAt: now });
   if (entity === 'Tasks' && rec.done) rec.doneAt = now;
   S.data[entity].push(rec);
-  enqueue({ action: 'create', entity, data: rec });
+  enqueue(Object.assign({ action: 'create', entity, data: rec }, opts && opts.silent ? { silent: true } : {}));
   return rec;
 }
 function updateRec(entity, id, patch) {
@@ -2077,7 +2077,7 @@ function commitMigrate() {
     createRec('Shared', {
       date: t.date, kind: 'expense', payer: p.payer, amount: amt, split: p.payer === 'fund' ? '' : 'half',
       otherShare: p.payer === 'fund' ? 0 : Math.round(amt / 2 * 100) / 100, note: stripShared(t.note) || t.category, category: t.category, txId: t.id, createdBy: 'me'
-    });
+    }, { silent: true }); // 轉入舊資料不通知群組
     n++;
   });
   MIG.pick = {};
@@ -2173,6 +2173,8 @@ function shareSettingsCard() {
       <button class="btn secondary" data-act="copyWebhook">複製 Webhook URL</button>` : '<p class="help">設定步驟見 README「LINE 群組自動記帳」。</p>'}
     <h3 style="margin-top:16px">最後收到的 LINE 訊息 <a data-act="shareRetry">重新整理 ↻</a></h3>
     ${lineDiag(L)}
+    ${L.groupBound && c.notify ? `<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-weight:600"><input type="checkbox" id="notifyToggle" ${c.notify.enabled ? 'checked' : ''}> 在 App 新增共同支出時通知群組</label>
+      <p class="help">${esc(c.partnerName)}在 App 記的也會通知。通知用的是 LINE 每月免費的 200 則（群組裡每個人各算一則），這個月已發 ${c.notify.sent} 次。${c.notify.last && !c.notify.last.ok ? `<br><span class="expense">上次通知沒送出：${esc(c.notify.last.error)}</span>` : ''}</p>` : ''}
   </div>`;
 }
 function lineDiag(L) {
@@ -2230,6 +2232,13 @@ Object.assign(ACTIONS, {
   copyPartnerLink: () => copyText('partnerLink'),
   copyWebhook: () => copyText('webhookUrl'),
   shareRetry: () => { S.shareCfg = null; render(); },
+});
+document.addEventListener('change', async e => {
+  if (e.target.id !== 'notifyToggle') return;
+  const on = e.target.checked;
+  try { const r = await api({ action: 'notifyConfig', data: { enabled: on } }); S.shareCfg.notify = r.data; toast(on ? '新增共同支出會通知群組' : '已關閉群組通知'); }
+  catch (err) { e.target.checked = !on; toast(err.message, true); }
+  render();
 });
 document.addEventListener('change', e => {
   const el = e.target;
